@@ -6,8 +6,8 @@
 #   - Synthetic /etc/passwd and /etc/group (no system user list leak)
 #   - Private /tmp, home tmpfs (anything not listed is empty)
 #   - No /sys, no /run (except systemd-resolved stub)
-#   - seccomp-bpf filter (~49 dangerous syscalls blocked by the kernel;
-#     mount/umount2/pivot_root left allowed so Claude Code's nested bwrap works)
+#   - seccomp-bpf filter (~52 dangerous syscalls blocked by the kernel, including
+#     mount/umount2/pivot_root, so no nested bwrap can run inside the jail)
 #   - --new-session (prevents TIOCSTI terminal injection into parent)
 #   - --die-with-parent (auto-cleanup on parent exit)
 #
@@ -46,6 +46,10 @@ case "$CONFIG_DIR" in
 esac
 mkdir -p -- "$CONFIG_DIR"
 
+# Do not set CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: it makes Claude Code wrap each Bash command in a
+# nested bwrap (PID namespace), which the AppArmor unpriv_bwrap profile denies. We prefer tighter
+# apparmor rules and dropping the token safety of claude. I anyway never put token in claude, only
+# put them in proxies.
 (exec /usr/bin/bwrap \
   --die-with-parent \
   --unshare-all \
@@ -94,7 +98,6 @@ mkdir -p -- "$CONFIG_DIR"
   --setenv USER llm_restricted \
   --setenv TMPDIR /tmp \
   --setenv CLAUDE_CONFIG_DIR "$CONFIG_DIR" \
-  --setenv CLAUDE_CODE_SUBPROCESS_ENV_SCRUB 1 \
   \
   "$CLAUDE_BIN" "$@") \
   \
