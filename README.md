@@ -1,12 +1,13 @@
-The goal of this project is to restrict the permissions of Claude.
+# restrict_llm
 
-Even if LLMs ask for permissions, they can bypass permissions with scripts to
-access folders you didn't explicitly authorize. Additionally, this is all controlled by Anthropic, if
-they change the logic of the permissions and if there is the smallest bug or vulnerability. Claude
-could access everything.
+Run Claude Code as a separate, locked-down Linux user inside a bubblewrap jail.
 
-Additionally, as we've seen with the malicious axios npm package, anyone running npm update for
-Claude code that day would have been affected.
+Why not rely on Claude Code's own permission prompts:
+
+- A script written by the model can reach folders you never authorized.
+- The permission logic is Anthropic's: one bug or change there and everything is reachable.
+- Supply chain: the malicious axios npm package would have hit anyone updating Claude Code
+  that day.
 
 Sources:
   - https://www.securityweek.com/critical-vulnerability-in-claude-code-emerges-days-after-source-leak/
@@ -17,6 +18,12 @@ Sources:
   - https://cybersecuritynews.com/claude-generated-commit-adds-promptmink-malware/
   - https://cyberunit.com/insights/claude-code-source-code-leak-business-implications/
   - https://papers.ssrn.com/sol3/papers.cfm?abstract_id=6504920
+
+```
+ you ── sudo (sw) ──> llm_restricted ── claude-sandboxed ──> bwrap jail ──> claude
+        one-way         ACLs: only          root-owned         namespaces
+        no password     allowed dirs        launcher           + seccomp
+```
 
 ## At a glance
 
@@ -37,71 +44,53 @@ Sources:
 
 ## How to run
 
-Two scripts, run in order. Both require `sudo`.
+Both scripts need `sudo`.
 
 ```bash
-# 1. Create the sandbox user, ACLs on $HOME / projects, sensitive-file deny
-#    list, and a sudoers entry so you can become llm_restricted without a
-#    password. Also installs Claude Code as llm_restricted (sha256-pinned
-#    installer) if it's not already in its ~/.local/bin. Idempotent — re-run
-#    any time you add new files / repos / Claude versions and want the rules
-#    refreshed.
+# 1. User, ACLs, deny list, sudoers entry, Claude Code install. Safe to re-run.
 sudo bash setup-llm-restricted_for_claude.sh
 
-# 2. (Optional) Host-wide hardening: disable systemd lingering for the user,
-#    block the cloud metadata service (169.254.169.254) for the UID, and —
-#    if APPLY_EGRESS=1 — pin the UID's outbound traffic to a small FQDN
-#    allowlist via nftables.
+# 2. Optional host hardening (see "Optional host hardening" below).
 sudo bash harden-host.sh
-# To enable the strict egress allowlist (will break web fetches outside the list):
-sudo APPLY_EGRESS=1 bash harden-host.sh
+sudo APPLY_EGRESS=1 bash harden-host.sh   # strict egress allowlist, breaks other web fetches
 
-# 3. Switch to the sandboxed user (NOPASSWD via the sudoers entry from step 1).
+# 3. Install the launcher and seccomp filter (see "Installing / updating" below).
+
+# 4. Switch to the sandboxed user.
 sudo -i -u llm_restricted
 
-# 4. Launch Claude Code. First run prompts for auth; the credentials are
-#    stored in /home/llm_restricted/.claude/, isolated from your own.
+# 5. Launch. First run asks for auth; credentials stay in /home/llm_restricted/.claude/.
 claude
 ```
 
-See **What this setup brings** below for what each rule actually does, and
-**Pitfalls** for residual risks the OS sandbox doesn't cover.
+Re-run step 1 after adding files, repositories or Claude versions, to refresh the rules.
 
 ## Namespace + seccomp sandbox (`claude-sandboxed`)
 
-`setup-llm-restricted_for_claude.sh` covers the OS-level layer (user/group,
-ACLs, sudoers, and the AppArmor-for-bwrap profile). The *runtime* confinement is
-provided by a separate launcher, **`claude-sandboxed`**, which wraps Claude Code
-in [bubblewrap](https://github.com/containers/bubblewrap):
+The setup script handles users and file permissions. The runtime jail is the launcher
+`claude-sandboxed`, which wraps Claude Code in
+[bubblewrap](https://github.com/containers/bubblewrap):
 
-- **All namespaces unshared** (`--unshare-all`) with networking re-enabled
-  (`--share-net`) and `--new-session` (blocks TIOCSTI terminal injection).
-- **Private mount namespace** — only explicitly bind-mounted paths are visible
-  (`~/projects`, `/home/emily/projects`, the config dir from `CLAUDE_CONFIG_DIR`
-  (`~/.claude` or `~/.claude-*`, one per launch), plus a minimal read-only
-  `/usr`, `/lib`, `/etc/ssl`, …). The rest of `$HOME` is a tmpfs; `/sys` and
-  `/run` (except the systemd-resolved stub) are absent.
-- **seccomp-bpf filter** — ~52 dangerous syscalls rejected with `EPERM`: `mount`/`umount2`/
-  `pivot_root`, kernel module loading, `kexec`/`reboot`, `ptrace`/`process_vm_*`, `bpf`, `io_uring`,
-  `perf_event_open`, raw sockets, clock/hostname changes, etc. Generated from
+- **Namespaces**: all unshared (`--unshare-all`), network re-enabled (`--share-net`).
+- **Terminal**: `--new-session` blocks TIOCSTI terminal injection.
+- **Filesystem**: only bind-mounted paths exist.
+  - Read-write: `~/projects`, `/home/emily/projects`, one config dir per launch
+    (`CLAUDE_CONFIG_DIR`: `~/.claude` or `~/.claude-*`).
+  - Read-only: minimal `/usr`, `/lib`, `/etc/ssl`, …
+  - Rest of `$HOME`: empty tmpfs. No `/sys`, no `/run` (except the systemd-resolved stub).
+- **seccomp-bpf filter**: ~52 syscalls rejected with `EPERM`. Generated from
   `generate-seccomp-filter.c`.
+  - `mount`/`umount2`/`pivot_root`, kernel modules, `kexec`/`reboot`
+  - `ptrace`/`process_vm_*`, `bpf`, `io_uring`, `perf_event_open`
+  - raw sockets, clock and hostname changes, etc.
 
-The setup script aliases `claude='/usr/local/bin/claude-sandboxed'` in the restricted user's
-`.bashrc`, so an interactive `claude` launches through the wrapper (convenience
-only — the raw binary is still reachable via full path or `command claude`).
+The setup script aliases `claude` to `/usr/local/bin/claude-sandboxed` in the restricted user's
+`.bashrc`. This is convenience only: the raw binary is still reachable by full path or
+`command claude`.
 
 ### Installing / updating the wrapper + filter
 
-The wrapper and its compiled seccomp filter are installed **manually** (the
-setup script does not copy them). Run on the **host**. Requires `gcc` and
-`libseccomp-dev`.
-
-Both are installed **root-owned, outside the restricted user's home**: the
-restricted user can run and read them, but neither replace nor edit them, jailed
-or not. Do not symlink the launcher into this repository, nor keep it in
-`~/.local/bin`: the jail can write to the repository, and `llm_restricted` owns
-`~/.local/bin` (Claude Code updates itself there), so either would let a session
-rewrite the launcher and drop the jail on its next start.
+Manual step, on the **host**. Needs `gcc` and `libseccomp-dev`.
 
 ```bash
 cd /home/<you>/projects/restrict_llm
@@ -116,10 +105,12 @@ sudo ./generate-seccomp-filter -o /usr/local/share/claude-sandboxed/seccomp-filt
 sudo chmod 644 /usr/local/share/claude-sandboxed/seccomp-filter.bpf
 ```
 
-Re-run step 1 whenever you edit `claude-sandboxed`, and step 2 whenever you edit
-the blocklist in `generate-seccomp-filter.c`, then **restart the Claude session**
-so the new filter is loaded (it's read from a file descriptor at launch, not
-re-read live).
+- Re-run step 1 after editing `claude-sandboxed`, step 2 after editing the blocklist.
+- **Restart the Claude session** afterwards: the filter is read once, at launch.
+- Both files must stay **root-owned, outside the restricted user's home**, so a session can
+  never rewrite the launcher and drop the jail on its next start. Do not:
+  - symlink the launcher into this repository (the jail can write here);
+  - keep it in `~/.local/bin` (`llm_restricted` owns it, Claude Code updates itself there).
 
 ### No nested bwrap
 
@@ -175,175 +166,187 @@ namespace with full capabilities through bwrap. Losing the scrub costs much less
 
 ## What this setup brings
 
-- User and group
-  - Creates group `llm_group`.
-  - Creates user `llm_restricted` (home `/home/llm_restricted`, primary group `llm_group`, shell `/bin/bash`).
-  - Locks the password (passwd -l) — no console / SSH-password / su access.
-  - Adds you (the invoking user) to `llm_group` so files Claude creates stay accessible.
-- Filesystem ACLs (POSIX)
-  - `g:llm_group:x` on your $HOME → traverse only (no ls, no reading other dotfiles).
-  - `g:llm_group:rwx` (recursive + default) on each `LLM_ALLOWED_DIRS` entry → full edit / move / delete in your project trees.
-  - `g:llm_group:rwx` (non-recursive) on /tmp.
-  - `g:llm_group:---` (deny) on sensitive paths:
-    - Every dotfile/dotdir directly under your $HOME (no exceptions). This blanket deny covers `.claude`, `.ssh`, `.aws`, `.gnupg`, `.config`, `.git-credentials`, `.local`, etc.
-    - In allowed dirs: files matching `.env*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `terraform.tfstate*`, `credentials*`
-    - In allowed dirs: directories named `.aws`, `.ssh`, `.terraform` (recursive deny + default deny)
-- Claude Code binary
-  - If `/home/llm_restricted/.local/bin/claude` is missing, installs it **as `llm_restricted`** via the official `https://claude.ai/install.sh`, so the binary — and any later self-update / postinstall code — runs as the sandbox UID, never as root or you.
-  - The installer is downloaded to a temp file and its sha256 verified against a pinned value before running (fails closed on mismatch). Override or disable with `CLAUDE_INSTALLER_SHA256=<hash>` / `CLAUDE_INSTALLER_SHA256=""`.
-  - Adds `~/.local/bin` to the restricted user's `.bashrc` PATH so `claude` / `claude-sandboxed` resolve. Setup never executes the binary — the smoke test only checks it is present.
-- Shared config for the restricted Claude
-  - Sets `export CLAUDE_CONFIG_DIR=/home/llm_restricted/.claude` in the restricted user's `.bashrc` and migrates any existing `~/.claude.json` into that directory. The bwrap wrapper makes `$HOME` a tmpfs and only binds `~/.claude`, so the default home-root `~/.claude.json` would be invisible (and a single-file bind breaks Claude's atomic temp+rename writes with `EBUSY`). Relocating it into the bound `~/.claude` dir keeps it readable and writable inside the jail. `bwrap` has no `--clearenv`, so the exported var propagates from an interactive shell into the sandbox.
-  - The restricted user has its own `/home/llm_restricted/.claude/` (created on first run).
-  - To share `CLAUDE.md`, agents, plugins, or settings with the restricted Claude, keep them in a directory under `LLM_ALLOWED_DIRS` (e.g. `~/projects/claude_config/`) and symlink the files into `/home/llm_restricted/.claude/`. The restricted user can read `LLM_ALLOWED_DIRS` but not your own `~/.claude/` — so direct symlinks from the restricted home into your private `.claude/` will fail by design.
-- Sudoers
-  - Writes `/etc/sudoers.d/llm_restricted`: lets you `sudo -u llm_restricted /bin/bash` without a password. One direction only `llm_restricted` itself has no sudo rights.
-- AppArmor profile for bwrap (Ubuntu 24.04+)
-  - When `kernel.apparmor_restrict_unprivileged_userns=1` is active, writes `/etc/apparmor.d/bwrap` granting only the `userns` permission so the `claude-sandboxed` bwrap wrapper can create user namespaces. Without it, bwrap fails with `setting up uid map: Permission denied`. The global restriction stays on for every other binary. No-op on hosts without the restriction / without bwrap / without `apparmor_parser`.
-- Convenience alias
-  - Appends `alias sw='sudo -i -u llm_restricted script -q /dev/null'` to `/home/$INVOKING_USER/.alias` (creates the file if missing). Source it from your shell rc (e.g. add `[ -f ~/.alias ] && . ~/.alias` to `~/.bashrc` / `~/.zshrc`) so `sw` drops you into the sandboxed shell. `script` gives that shell a terminal owned by `llm_restricted`, so a pinentry (e.g. for a YubiKey PIN) can open it; nothing is recorded. Idempotent — guarded by a marker line so re-runs don't duplicate the entry, and an older managed `sw` line is rewritten in place.
+Done by `setup-llm-restricted_for_claude.sh`.
 
-## Pitfalls — how Claude (or a compromised tool it runs) could still cause harm
+**User and group**
 
-  - `/tmp` and other world-writable paths. `/tmp` (and `/var/tmp`, `/dev/shm`) are accessible to all
-    users by default. Anything Claude downloads, builds, or extracts there is fully under its
-    control. If you cp something out of /tmp later as your user, you're trusting whatever's there.
-  - Files created in `ALLOWED_DIRS` after setup are not auto-protected. A new .env you drop into a
-    repo after running the script inherits the broad rwx ACL. The deny list only applies to files
-    that existed at scan time. Re-run the script after major changes — or set up a daily systemd
-    timer.
-  - Newly cloned repos may carry their own ACLs. git clone typically creates fresh files which
-    inherit the default ACL — fine. But cp -p, tar -p, or restore-from-backup can drop files with
-    original ownership and explicit ACLs that override the parent's defaults. Spot-check getfacl on
-    imported trees.
-  - While `~/.git/` access is disabled, local project's .git are accessible, Claude can:
-    - Run git config to set a credential helper or core.sshCommand.
-    - Run git commit --amend --no-edit to silently rewrite history that you wrote.
-    - Run git push to remotes (if a credential helper is configured globally for your user — check:
-      git config --global --get credential.helper. If it points to cache or store, those store creds
-      in user-readable files; the cache helper uses a socket in XDG_RUNTIME_DIR/, owned by your user
-      — Claude can't reach it, OK. The store helper writes ~/.git-credentials plain-text — make sure
-      that's outside the allowed dirs).
-    - Add post-commit / pre-push hooks that run when you later run git in that repo.
-  - Ambient credentials & sockets that aren't in ~/.
-    - AWS instance metadata service (IMDS) at 169.254.169.254 — reachable from any user on EC2. If this machine were on EC2
-  with an instance role, llm_restricted could grab credentials over HTTP. Check curl http://169.254.169.254/latest/meta-data/
-   from inside the sandbox; if it works, that's an exposure.
-    - Docker / Podman socket: /var/run/docker.sock if present and group docker membership leaks → root-equivalent. Verify
-  llm_restricted is not in docker. (groups llm_restricted should show only llm_group.)
-    - systemd user manager, dbus session, gpg-agent, ssh-agent: if you're logged in graphically as $INVOKING_USER, those agents have
-  sockets in /run/user/$UID/. By default /run/user/<$INVOKING_USER-uid> is mode 700 and inaccessible to other users — but worth
-  double-checking with stat /run/user/$(id -u).
-    - Pulseaudio / Wayland / X11 sockets — in a normal desktop, these belong to your user; llm_restricted can't connect. But
-  if you set xhost + or share XDG_RUNTIME_DIR, it could.
-  - Setuid / capability binaries. A buggy setuid binary anywhere on $PATH is a privilege escalation route for any local user,
-   including llm_restricted. Run find / -perm -4000 -type f 2>/dev/null periodically.
-  - Network egress = data exfiltration. Claude can read files in allowed dirs (which now includes anything not on the deny
-  list) and curl them anywhere. The OS sandbox doesn't prevent leaking your project source code. If you care about that, you
-  need network-level controls (egress firewall, only-Anthropic-API allowlist).
-  - Shell escape via the binary itself. Claude Code as a tool can run arbitrary shell commands the model decides on. The OS
-  sandbox bounds what those shell commands can do, but doesn't audit them. Logs are local to llm_restricted's home and the
-  model can edit/delete them.
-  - Git hooks / Makefiles / build scripts in your repos can run as your user later. llm_restricted can plant a malicious
-  Makefile, package.json postinstall, .git/hooks/post-checkout, pyproject.toml build hook, etc. The next time you make, npm
-  install, pip install -e ., or git pull (some hooks fire on pull), it runs as $INVOKING_USER, with full access to your secrets. This
-  is the single biggest practical risk — OS sandboxing doesn't help.
-  - systemd --user units and crontabs for llm_restricted. Once it's a real user, it can write crontab -e and
-  ~/.config/systemd/user/. Anything dropped there persists across reboots and runs whenever its user manager starts.
-  Detection: loginctl enable-linger llm_restricted would let units run without a session — disable with loginctl
-  disable-linger llm_restricted if you want to bound this.
-  - The sudoers entry is a foothold by design. Anyone who compromises your user account can sudo -i -u llm_restricted bash
-  without a password. So this isn't isolation between you-and-attacker; it's isolation between you-as-trusted-user and
-  you-as-running-an-LLM. If your account itself is compromised, the sandbox doesn't help.
+- Group `llm_group`; user `llm_restricted` (home `/home/llm_restricted`, shell `/bin/bash`).
+- Password locked (`passwd -l`): no console, SSH-password or `su` access.
+- You are added to `llm_group`, so files Claude creates stay accessible to you.
+
+**Filesystem ACLs (POSIX)**
+
+| ACL for `llm_group` | Where | Effect |
+|---|---|---|
+| `x` | your `$HOME` | traverse only: no `ls`, no reading dotfiles |
+| `rwx`, recursive + default | each `LLM_ALLOWED_DIRS` entry | full edit / move / delete |
+| `rwx`, non-recursive | `/tmp` | |
+| `---` (deny) | every dotfile/dotdir directly under `$HOME` | covers `.claude`, `.ssh`, `.aws`, `.gnupg`, `.config`, `.git-credentials`, `.local`, … |
+| `---` (deny) | in allowed dirs: `.env*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `terraform.tfstate*`, `credentials*` | |
+| `---` (deny), recursive + default | in allowed dirs: directories `.aws`, `.ssh`, `.terraform` | |
+
+**Claude Code binary**
+
+- Installed **as `llm_restricted`** from `https://claude.ai/install.sh` if
+  `/home/llm_restricted/.local/bin/claude` is missing. The binary and its self-updates never run
+  as root or as you.
+- Installer sha256 is checked against a pinned value; mismatch aborts. Override with
+  `CLAUDE_INSTALLER_SHA256=<hash>`, disable with `CLAUDE_INSTALLER_SHA256=""`.
+- `~/.local/bin` is added to the restricted user's PATH.
+- Setup never executes the binary; the smoke test only checks it is present.
+
+**Config for the restricted Claude**
+
+- `CLAUDE_CONFIG_DIR=/home/llm_restricted/.claude` is exported in the restricted `.bashrc`, and
+  an existing `~/.claude.json` is moved into that directory. Reasons:
+  - the jail makes `$HOME` a tmpfs and binds only the config dir, so `~/.claude.json` would be
+    invisible;
+  - binding the single file breaks Claude's temp+rename writes (`EBUSY`).
+- bwrap has no `--clearenv`, so the exported variable reaches the jail.
+- To share `CLAUDE.md`, agents, plugins or settings: keep them under `LLM_ALLOWED_DIRS`
+  (e.g. `~/projects/claude_config/`) and symlink them into `/home/llm_restricted/.claude/`.
+  Symlinks into your own `~/.claude/` fail by design.
+
+**Sudoers**
+
+- `/etc/sudoers.d/llm_restricted`: you can `sudo -u llm_restricted /bin/bash` without a password.
+- One way only: `llm_restricted` has no sudo rights.
+
+**AppArmor profile for bwrap (Ubuntu 24.04+)**
+
+- Only when `kernel.apparmor_restrict_unprivileged_userns=1`; otherwise skipped.
+- Writes `/etc/apparmor.d/bwrap`, granting bwrap the `userns` permission. Without it bwrap fails
+  with `setting up uid map: Permission denied`.
+- The restriction stays on for every other binary.
+- **Ubuntu 26 ships its own, stricter bwrap profile** (see "No nested bwrap"). This step predates
+  it and loads a profile with the same name.
+
+**`sw` alias**
+
+- Adds `alias sw='sudo -i -u llm_restricted script -q /dev/null'` to `/home/$INVOKING_USER/.alias`.
+- Source it from your shell rc: `[ -f ~/.alias ] && . ~/.alias`.
+- `script` gives the shell a terminal owned by `llm_restricted`, so a pinentry (e.g. YubiKey
+  PIN) can open. Nothing is recorded.
+- Re-runs update the line in place, no duplicates.
+
+## Pitfalls: how Claude (or a compromised tool it runs) could still cause harm
+
+**Code that runs as you later (biggest practical risk)**
+
+- `llm_restricted` can plant a `Makefile`, `package.json` postinstall,
+  `.git/hooks/post-checkout`, `pyproject.toml` build hook, …
+- Your next `make`, `npm install`, `pip install -e .` or `git pull` runs it as you, with all
+  your secrets. OS sandboxing does not help: review before running.
+
+**Project `.git` directories are reachable** (your `~/.git*` is not). Claude can:
+
+- set a credential helper or `core.sshCommand` with `git config`;
+- rewrite your history (`git commit --amend --no-edit`);
+- add hooks that run when you later use git there;
+- `git push`, if a credential helper is reachable. Check
+  `git config --global --get credential.helper`:
+  - `cache`: socket in your `XDG_RUNTIME_DIR`, not reachable, fine;
+  - `store`: plaintext `~/.git-credentials`, keep it outside the allowed dirs.
+
+**Files that escape the deny list**
+
+- The deny list is a one-shot scan. A `.env` added later inherits `rwx`: re-run the script, or
+  use a daily systemd timer.
+- `cp -p`, `tar -p` and restored backups keep their own ACLs, overriding the defaults.
+  Spot-check imported trees with `getfacl`. A plain `git clone` is fine.
+
+**World-writable paths** (`/tmp`, `/var/tmp`, `/dev/shm`)
+
+- Anything Claude puts there is under its control. Do not trust what you copy out.
+
+**Ambient credentials and sockets outside `~/`**
+
+- Cloud metadata service (IMDS) at `169.254.169.254`: on a cloud VM with an instance role,
+  `llm_restricted` could fetch credentials. Test from the sandbox:
+  `curl http://169.254.169.254/latest/meta-data/`.
+- Docker / Podman socket: `docker` group membership is root-equivalent.
+  `groups llm_restricted` must show only `llm_group`.
+- systemd user manager, dbus, gpg-agent, ssh-agent: sockets in `/run/user/$UID/`, mode 700 by
+  default. Verify with `stat /run/user/$(id -u)`.
+- Pulseaudio / Wayland / X11: not reachable, unless you run `xhost +` or share
+  `XDG_RUNTIME_DIR`.
+
+**Network egress = data exfiltration**
+
+- Claude can read everything in the allowed dirs that is not denied, and send it anywhere.
+- Only network controls stop that: egress firewall or allowlist (see `harden-host.sh`).
+
+**Other**
+
+- Setuid binaries: one buggy setuid binary on `$PATH` is a privilege escalation for any local
+  user. Check periodically: `find / -perm -4000 -type f 2>/dev/null`.
+- No audit: shell commands are bounded, not logged. Claude's own logs live in its home and it
+  can edit or delete them.
+- Persistence: `llm_restricted` can write its crontab and `~/.config/systemd/user/`. Keep
+  lingering off (`loginctl disable-linger llm_restricted`) so units only run during a session.
+- The sudoers entry is a foothold by design: whoever compromises your account becomes
+  `llm_restricted` without a password. This isolates you from the LLM you run, not from an
+  attacker who already is you.
 
 ## Recommended host-side hygiene
 
-These changes apply to **your own user account**, not the sandbox — they reduce
-the blast radius if anything running as you (Claude, a build script, a VS Code
-extension, etc.) reads ambient secrets.
+For **your own account**, not the sandbox: it limits what anything running as you (Claude, a
+build script, an editor extension) can read.
 
 ### Stop using `credential.helper = store`
 
-The `store` helper writes git credentials plaintext to `~/.git-credentials`,
-one URL per line in the form `https://user:token@host/path`. Mode is 600 so
-the OS protects it from other users — but anyone running *as you* gets the
-raw tokens. Replace it with an in-memory or keyring-backed helper:
+- `store` writes tokens in plaintext to `~/.git-credentials` (`https://user:token@host/path`).
+- Mode 600 protects it from other users, not from code running as you.
 
 ```bash
 git config --global --unset credential.helper
 ```
 
-Best practice (most likely already enforced): switch repos to SSH (`git@github.com:org/repo.git`)
-and skip HTTPS auth entirely.
-
+Better: use SSH remotes (`git@github.com:org/repo.git`) and skip HTTPS auth entirely.
 
 ## Optional host hardening: `harden-host.sh`
 
-`setup-llm-restricted_for_claude.sh` only touches the sandbox user. If you also
-want network egress restrictions, IMDS blocking, and no systemd lingering, run
-the companion script **after** the user has been created:
-
-The egress allowlist is **opt-in** (`APPLY_EGRESS=1`); without it, the
-script still installs the IMDS block, disables lingering, and tightens
-`/tmp` — no impact on outbound web traffic.
-
-> **Heads-up if you enable `APPLY_EGRESS=1`: expect web fetches to break.**
-> The allowlist is intentionally narrow — only the FQDNs explicitly resolved
-> into the nftables set are reachable. Anything Claude tries to do that
-> touches a host outside that list will fail: random `curl`/`wget` of
-> arbitrary URLs, package installs from registries you didn't enable,
-> fetching Docker images, hitting a Stack Overflow / docs site, calling an
-> internal API, etc. If you need a particular host reachable, add it via
-> `EXTRA_FQDNS=` and re-run, or set `ALLOW_PACKAGE_REGISTRIES=1` for the
-> common npm/pypi case. Claude itself still works because `api.anthropic.com`
-> is allowed; git over HTTPS to github.com works for the same reason.
+Run it **after** the setup script has created the user.
 
 ```bash
 sudo bash harden-host.sh
 ```
 
-What it does:
+| What | How | Effect |
+|---|---|---|
+| No systemd lingering | `loginctl disable-linger` | user units and timers stop with the session: no persistence across reboots |
+| Cloud metadata block | nftables rule on `169.254.169.254`, scoped to the `llm_restricted` UID | closes "sandbox → IAM token → your cloud resources"; your own shells are unaffected; no-op on a laptop |
+| Egress allowlist (opt-in, `APPLY_EGRESS=1`) | nftables, scoped to the UID, own table `inet llm_egress` | only DNS (UDP/TCP 53) and HTTPS to the listed hosts; no conflict with `ufw` / `firewalld` |
 
-- **Disables systemd lingering** for `llm_restricted` (`loginctl disable-linger`).
-  User-level units / timers can no longer keep running across reboots without
-  an active session — closes a persistence path.
-- **Blocks the cloud metadata service** (`169.254.169.254`) via an nftables
-  rule scoped to the `llm_restricted` UID. On a cloud VM with an instance
-  role, this closes the "sandbox → IAM token → your S3 buckets" escalation
-  path; your own shells still reach IMDS normally because the rule is
-  UID-scoped. On a normal workstation/laptop the address isn't routed
-  anywhere, so the rule is a no-op.
-- **Egress allowlist (UID-scoped, nftables)**. Resolves a list of FQDNs
-  (`api.anthropic.com`, `statsig.anthropic.com`, `claude.ai`,
-  `github.com`/`api.github.com`/`codeload.github.com`/`*.githubusercontent.com`)
-  at install time, pins the IPs into a set, and drops everything else for the
-  UID — DNS (UDP/TCP 53) and HTTPS to the resolved IPs are allowed; nothing
-  else. The rules live in their own table (`inet llm_egress`) so they don't
-  conflict with `ufw`, `firewalld`, or hand-rolled rules.
+Hosts in the allowlist, resolved to IPs at install time: `api.anthropic.com`,
+`statsig.anthropic.com`, `claude.ai`, `github.com`, `api.github.com`, `codeload.github.com`,
+`*.githubusercontent.com`.
+
+> **With `APPLY_EGRESS=1`, expect web fetches to break.** Anything outside the list fails:
+> arbitrary `curl`/`wget`, package registries, Docker images, documentation sites, internal
+> APIs. Add hosts with `EXTRA_FQDNS=`, or set `ALLOW_PACKAGE_REGISTRIES=1` for npm/pypi.
+> Claude itself and git over HTTPS to github.com keep working.
 
 ### Knobs
 
 | Env var | Default | Effect |
 |---|---|---|
 | `LLM_USER` | `llm_restricted` | Which user to filter |
-| `APPLY_EGRESS` | `0` | Set to `1` to install the FQDN allowlist (drops all other outbound for the UID). Leave at `0` to keep only the IMDS block + lingering. |
-| `ALLOW_PACKAGE_REGISTRIES` | `0` | (Only meaningful with `APPLY_EGRESS=1`.) Set to `1` to also allow `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org` |
-| `EXTRA_FQDNS` | (empty) | (Only meaningful with `APPLY_EGRESS=1`.) Space-separated extra hostnames to add to the allowlist |
+| `APPLY_EGRESS` | `0` | `1` installs the allowlist and drops all other outbound traffic for the UID |
+| `ALLOW_PACKAGE_REGISTRIES` | `0` | With `APPLY_EGRESS=1`: also allow `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org` |
+| `EXTRA_FQDNS` | (empty) | With `APPLY_EGRESS=1`: space-separated extra hostnames |
 
 ### Caveats
 
-- **DNS-resolved IPs go stale.** GitHub's edge IPs in particular rotate. Re-run
-  `harden-host.sh` to refresh, or schedule it with a daily systemd timer:
+- **Resolved IPs go stale** (GitHub's rotate). Re-run the script, or schedule it daily:
   ```
   systemd-run --on-calendar=daily --unit=harden-host bash /home/$INVOKING_USER/projects/restrict_llm/harden-host.sh
   ```
-- **DNS itself is not allowlisted.** UDP/TCP 53 is open to whatever resolver is
-  configured, so DNS exfiltration is still possible. To close that, pin DNS
-  to a specific resolver (`ip daddr 1.1.1.1` etc.) — left out of the default
-  rules to avoid breaking systemd-resolved setups.
-- **No IPv6 allowlist by default.** The default rules only cover IPv4. If your
-  network has IPv6, add an `allow_v6` set + `ip6 daddr @allow_v6` rule, or
-  block IPv6 egress entirely for the UID.
+- **DNS is not restricted.** Port 53 is open to any resolver, so DNS exfiltration remains
+  possible. Fix: pin a resolver (`ip daddr 1.1.1.1`). Not done by default, it breaks
+  systemd-resolved setups.
+- **IPv4 only.** With IPv6, add an `allow_v6` set and an `ip6 daddr @allow_v6` rule, or block
+  IPv6 egress for the UID.
 
 ### Reversal
 
@@ -358,27 +361,22 @@ sudo sed -i '/llm_egress.nft/d;/managed by harden-host.sh/d' /etc/nftables.conf
 
 ## Future improvements
 
-- Fold the `claude-sandboxed` install + seccomp-filter generation into
-  `setup-llm-restricted_for_claude.sh` (currently a manual step — see
-  "Installing / updating the wrapper + filter" above).
-- Switch the seccomp filter from a denylist to an allowlist (more secure but
-  more fragile — see the rationale comment in `generate-seccomp-filter.c`).
-- IPv6 egress allowlist + DNS pinning in `harden-host.sh`.
+- Install `claude-sandboxed` and generate the seccomp filter from the setup script (manual
+  today).
+- Seccomp allowlist in place of the denylist: more secure, more fragile (see the comment in
+  `generate-seccomp-filter.c`).
+- IPv6 egress allowlist and DNS pinning in `harden-host.sh`.
 
 ## What this setup does NOT do
 
-Across all three scripts (`setup-llm-restricted_for_claude.sh`,
-`claude-sandboxed`, `harden-host.sh`):
+Across the three scripts (`setup-llm-restricted_for_claude.sh`, `claude-sandboxed`,
+`harden-host.sh`):
 
-  - **No resource limits** (CPU / memory / disk / process count) — no cgroup caps anywhere.
-  - **No `.git/` deny** — Claude Code needs git for its workflow, so `.git/` is reachable inside allowed dirs.
-  - **No re-scan trigger** — the sensitive-file deny list is a one-shot scan at
-    `setup-llm-restricted_for_claude.sh` run time; secrets added afterward inherit the
-    broad `rwx` ACL until you re-run it.
-  - **No automatic wrapper install** — `claude-sandboxed` and its seccomp BPF are installed
-    manually (see "Installing / updating the wrapper + filter"); the setup script only
-    aliases `claude` to the wrapper.
-  - **No network restriction by default** — `harden-host.sh` always installs the IMDS block
-    and disables lingering, but the egress allowlist is opt-in (`APPLY_EGRESS=1`); without it,
-    outbound traffic is unrestricted. Even with it, DNS exfil and IPv6 egress stay open (see caveats).
-  - **No command auditing** — the sandbox bounds what shell commands can do but doesn't log or inspect them.
+- **No resource limits**: no cgroup caps on CPU, memory, disk or process count.
+- **No `.git/` deny**: Claude Code needs git, so `.git/` is reachable in allowed dirs.
+- **No re-scan trigger**: secrets added after the setup run inherit `rwx` until you re-run it.
+- **No automatic wrapper install**: launcher and filter are installed manually; the setup
+  script only aliases `claude` to the wrapper.
+- **No network restriction by default**: the egress allowlist is opt-in. Even with it, DNS
+  exfiltration and IPv6 stay open.
+- **No command auditing**: commands are bounded, not logged or inspected.
