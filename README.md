@@ -83,6 +83,9 @@ The setup script handles users and file permissions. The runtime jail is the lau
   - `mount`/`umount2`/`pivot_root`, kernel modules, `kexec`/`reboot`
   - `ptrace`/`process_vm_*`, `bpf`, `io_uring`, `perf_event_open`
   - raw sockets, clock and hostname changes, etc.
+- **Root-owned launcher**: `/usr/local/bin/claude-sandboxed` and its filter belong to root.
+  `llm_restricted` can run and read them but cannot modify or replace them, inside or outside
+  the jail.
 
 The setup script aliases `claude` to `/usr/local/bin/claude-sandboxed` in the restricted user's
 `.bashrc`. This is convenience only: the raw binary is still reachable by full path or
