@@ -31,15 +31,14 @@ struct blocked_syscall {
 
 static const struct blocked_syscall blocklist[] = {
     /* ── Mounting / filesystem topology ─────────────────────────────── */
-    /* mount/umount2/pivot_root are REQUIRED by a nested bwrap (Claude Code's
-     * inner Bash sandbox spawns bwrap on Linux even when its own sandbox is
-     * disabled). bwrap's first setup step is mount(NULL,"/",NULL,MS_SLAVE|MS_REC)
-     * which seccomp would reject with EPERM ("Failed to make / slave").
-     * These are left UNBLOCKED so nested bwrap can complete. The file-visibility
-     * boundary is still enforced by the OUTER mount namespace + bind mounts in
-     * claude-sandboxed (a nested mount only affects the already-restricted view),
-     * so this does not expose new host paths — it only restores kernel mount-API
-     * attack surface. chroot stays blocked (bwrap uses pivot_root, not chroot). */
+    /* mount/umount2/pivot_root are blocked: nothing inside the jail may change the mount
+     * topology. This rules out a nested bwrap, whose first setup step is
+     * mount(NULL,"/",NULL,MS_SLAVE|MS_REC) ("Failed to make / slave"), so Claude Code must not
+     * be configured to sandbox its own Bash commands (see README). The outer bwrap is not
+     * affected: it loads this filter only after its own mounts are done. */
+    { SCMP_SYS(mount),             "mount",             "prevent mount topology changes" },
+    { SCMP_SYS(umount2),           "umount2",           "prevent mount topology changes" },
+    { SCMP_SYS(pivot_root),        "pivot_root",        "prevent root filesystem switch" },
     { SCMP_SYS(chroot),            "chroot",            "prevent chroot escape tricks" },
 #ifdef __NR_fsopen
     { SCMP_SYS(fsopen),            "fsopen",            "new mount API" },
@@ -224,13 +223,10 @@ int main(int argc, char *argv[]) {
     /* Block SOCK_RAW in socket() — prevents packet sniffing / spoofing.
      * Allow SOCK_STREAM (TCP) and SOCK_DGRAM (UDP) normally.
      *
-     * AF_NETLINK is EXEMPTED from this block. Like the mount/umount2/pivot_root
-     * exemptions above, this is required by a nested bwrap (Claude Code's inner
-     * Bash sandbox spawns bwrap on Linux). That inner bwrap unshares the network
-     * namespace and brings up loopback via
+     * AF_NETLINK is EXEMPTED from this block. glibc lists network interfaces
+     * (getifaddrs, and getaddrinfo's address selection) via
      *   socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE)
-     * If we block it, the inner bwrap dies and *every shell command* fails with:
-     *   bwrap: loopback: Failed to create NETLINK_ROUTE socket: Operation not permitted
+     * so blocking it degrades name resolution and breaks tools such as `ip`.
      * A netlink "raw" socket is just the netlink convention — it is NOT a
      * packet-sniffing/spoofing primitive, so exempting it costs no security
      * (and llm_restricted has no CAP_NET_ADMIN to reconfigure host networking).
