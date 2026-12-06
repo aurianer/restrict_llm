@@ -81,8 +81,8 @@ in [bubblewrap](https://github.com/containers/bubblewrap):
   (`~/.claude` or `~/.claude-*`, one per launch), plus a minimal read-only
   `/usr`, `/lib`, `/etc/ssl`, …). The rest of `$HOME` is a tmpfs; `/sys` and
   `/run` (except the systemd-resolved stub) are absent.
-- **seccomp-bpf filter** — ~49 dangerous syscalls rejected with `EPERM`: kernel
-  module loading, `kexec`/`reboot`, `ptrace`/`process_vm_*`, `bpf`, `io_uring`,
+- **seccomp-bpf filter** — ~52 dangerous syscalls rejected with `EPERM`: `mount`/`umount2`/
+  `pivot_root`, kernel module loading, `kexec`/`reboot`, `ptrace`/`process_vm_*`, `bpf`, `io_uring`,
   `perf_event_open`, raw sockets, clock/hostname changes, etc. Generated from
   `generate-seccomp-filter.c`.
 
@@ -121,27 +121,57 @@ the blocklist in `generate-seccomp-filter.c`, then **restart the Claude session*
 so the new filter is loaded (it's read from a file descriptor at launch, not
 re-read live).
 
-### Nested bwrap — why `mount`/`umount2`/`pivot_root` stay allowed
+### No nested bwrap
 
-Claude Code's own Bash tool spawns a **nested** bwrap on Linux — it does this
-even when Claude Code's *internal* sandbox is toggled off. For that inner bwrap
-to initialize inside this outer sandbox, the seccomp filter must leave `mount`,
-`umount2`, and `pivot_root` unblocked. bwrap's first setup step is
-`mount(NULL, "/", NULL, MS_SLAVE|MS_REC, NULL)`; if `mount` is blocked, seccomp
-returns `EPERM` and **every shell command dies** with:
+`claude-sandboxed` is the **only** bwrap layer. Claude Code must not wrap its Bash commands in a
+second one.
+
+This is deliberate, to keep Ubuntu's AppArmor hardening of bwrap intact: a second layer only
+works if that profile is loosened for the whole host (see below).
 
 ```
-bwrap: Failed to make / slave: Operation not permitted
+ claude-sandboxed -> outer bwrap -> claude -> Bash command      (works)
+                                           -> inner bwrap -> X  (denied)
 ```
 
-The filter therefore ships with those three syscalls allowed (see the comment at
-the top of the mount section in `generate-seccomp-filter.c`). This does **not**
-widen filesystem access: which host paths are reachable is enforced by the outer
-mount namespace + bind mounts, so a nested mount only rearranges the
-already-restricted view. The only cost is restored kernel mount-API attack
-surface — an acceptable trade to let Claude Code run shell commands at all.
-`chroot` and the newer mount-API calls (`fsopen`, `move_mount`, `open_tree`, …)
-stay blocked (standard bwrap doesn't need them).
+**Keep both of these off**, each one starts an inner bwrap:
+
+- `sandbox.enabled: true` in Claude Code's settings.
+- `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`. It strips credentials from subprocess environments, but
+  on Linux it also runs every Bash command in its own PID (process identifier) namespace through
+  bwrap, whatever `sandbox.enabled` says.
+
+**Why an inner bwrap cannot work:**
+
+- Ubuntu 26 ships a strict AppArmor profile (`/etc/apparmor.d/bwrap-userns-restrict`).
+  Everything started inside a bwrap gets the `unpriv_bwrap` profile, which denies all
+  capabilities. An inner bwrap needs `CAP_SYS_ADMIN`.
+- The seccomp filter blocks `mount`, `umount2` and `pivot_root`, which bwrap needs to set up.
+  Nothing else in the jail needs them. The outer bwrap is unaffected: it loads the filter after
+  its own mounts.
+
+**How it shows up:** every shell command fails with one of
+
+```
+bwrap: No permissions to create a new namespace, likely because the kernel does not allow
+non-privileged user namespaces.                        <- AppArmor (Ubuntu 26)
+bwrap: Failed to make / slave: Operation not permitted <- seccomp
+```
+
+For the AppArmor case, `sudo journalctl -k | grep 'apparmor="DENIED"'` shows:
+
+```
+apparmor="DENIED" operation="capable" profile="unpriv_bwrap" comm="bwrap" capname="sys_admin"
+```
+
+**Why not loosen the AppArmor profile instead:** any program on the host could then get a user
+namespace with full capabilities through bwrap. Losing the scrub costs much less:
+
+| The scrub gave | Without it |
+|---|---|
+| No credentials in subprocess environments | bwrap has no `--clearenv`: anything exported in the launching shell or in the settings `env` block is visible to commands. Keep tokens out of both (use a proxy). |
+| Commands cannot read other processes' environments in `/proc` | Already covered: `--unshare-all` limits `/proc` to the jail. |
+| Commands cannot read the `claude` process environment | Lost. Claude Code's credentials are in the bound config dir, readable anyway. |
 
 ## What this setup brings
 
